@@ -1,0 +1,201 @@
+import json
+import math
+from collections import deque
+import pythonmod
+from pythonmod import events
+
+GRAVITY = -9.8
+AIR_DRAG = 0.98
+DT = 0.05
+MAX_BFS = 64
+GROUND_Y = -60
+
+
+class WorldAdapter:
+    def __init__(self):
+        self.world = None
+
+    def bind(self, player):
+        if self.world is None:
+            w = player.world() if callable(player.world) else player.world
+            is_cli = w.is_client() if callable(w.is_client) else w.is_client
+            if not is_cli:
+                self.world = w
+
+    def get_block_id(self, x, y, z):
+        if not self.world:
+            return "minecraft:air"
+        try:
+            b = self.world.get_block(int(x), int(y), int(z))
+            if b is None:
+                return "minecraft:air"
+            if isinstance(b, str):
+                return b
+            return str(b.id() if callable(b.id) else b.id)
+        except Exception as e:
+            pythonmod.warn("get_block error: " + str(e))
+            return "minecraft:air"
+
+    def is_solid(self, x, y, z):
+        if y <= GROUND_Y:
+            return True
+        bid = self.get_block_id(x, y, z)
+        return bid not in (
+            "minecraft:air",
+            "minecraft:cave_air",
+            "minecraft:void_air",
+            "minecraft:water",
+            "minecraft:lava"
+        )
+
+    def set_block(self, x, y, z, block_id):
+        if not self.world:
+            return
+        try:
+            self.world.set_block(int(x), int(y), int(z), str(block_id))
+        except Exception as e:
+            pythonmod.warn("set_block error: " + str(e))
+
+
+class PhysicsBody:
+    def __init__(self, x, y, z, block_id="minecraft:cobblestone", mass=2.5, vx=0.0, vy=0.0, vz=0.0):
+        self.pos = [float(x), float(y), float(z)]
+        self.grid_pos = (int(x), int(y), int(z))
+        self.vel = [float(vx), float(vy), float(vz)]
+        self.mass = float(mass)
+        self.block_id = str(block_id)
+        self.active = True
+
+    def apply_force(self, fx, fy, fz):
+        # 2-й закон Ньютона: a = F / m
+        self.vel[0] += (fx / self.mass) * DT
+        self.vel[1] += (fy / self.mass) * DT
+        self.vel[2] += (fz / self.mass) * DT
+
+    def step(self):
+        self.apply_force(0.0, self.mass * GRAVITY, 0.0)
+        self.vel = [v * AIR_DRAG for v in self.vel]
+        self.pos[0] += self.vel[0] * DT
+        self.pos[1] += self.vel[1] * DT
+        self.pos[2] += self.vel[2] * DT
+
+    def energy(self):
+        v_sq = self.vel[0]**2 + self.vel[1]**2 + self.vel[2]**2
+        ek = 0.5 * self.mass * v_sq
+        ep = self.mass * abs(GRAVITY) * max(0.0, self.pos[1] - GROUND_Y)
+        return ek + ep
+
+
+class PhysicsManager:
+    def __init__(self, adapter):
+        self.adapter = adapter
+        self.bodies = []
+        self.chunk_energy = {}
+
+    def find_floating_cluster(self, start_pos):
+        visited = set()
+        queue = deque([start_pos])
+
+        while queue:
+            pos = queue.popleft()
+            if pos in visited:
+                continue
+            visited.add(pos)
+
+            if pos[1] <= GROUND_Y or len(visited) > MAX_BFS:
+                return []
+
+            for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+                nxt = (pos[0] + dx, pos[1] + dy, pos[2] + dz)
+                if nxt not in visited and self.adapter.is_solid(*nxt):
+                    queue.append(nxt)
+
+        return list(visited)
+
+    def on_block_broken(self, bx, by, bz):
+        for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+            neighbor = (bx + dx, by + dy, bz + dz)
+            if self.adapter.is_solid(*neighbor):
+                cluster = self.find_floating_cluster(neighbor)
+                for cx, cy, cz in cluster:
+                    bid = self.adapter.get_block_id(cx, cy, cz)
+                    self.adapter.set_block(cx, cy, cz, "minecraft:air")
+                    self.bodies.append(PhysicsBody(cx, cy, cz, block_id=bid))
+
+    def resolve_collisions(self):
+        # 3-й закон Ньютона: взаимный обмен импульсом при столкновении
+        n = len(self.bodies)
+        for i in range(n):
+            for j in range(i + 1, n):
+                a = self.bodies[i]
+                b = self.bodies[j]
+                if not (a.active and b.active):
+                    continue
+                if (abs(a.pos[0] - b.pos[0]) < 0.95 and
+                    abs(a.pos[1] - b.pos[1]) < 0.95 and
+                    abs(a.pos[2] - b.pos[2]) < 0.95):
+                    rel_vy = b.vel[1] - a.vel[1]
+                    if rel_vy < 0:
+                        impulse = -1.35 * rel_vy / (1.0 / a.mass + 1.0 / b.mass)
+                        a.vel[1] -= impulse / a.mass
+                        b.vel[1] += impulse / b.mass
+
+    def tick(self):
+        if not self.bodies:
+            return
+
+        self.chunk_energy.clear()
+        self.resolve_collisions()
+
+        for body in self.bodies:
+            if not body.active:
+                continue
+
+            old_gx, old_gy, old_gz = body.grid_pos
+            body.step()
+            new_gx = int(round(body.pos[0]))
+            new_gy = int(round(body.pos[1]))
+            new_gz = int(round(body.pos[2]))
+
+            if self.adapter.is_solid(new_gx, new_gy - 1, new_gz) and body.vel[1] <= 0:
+                if (old_gx, old_gy, old_gz) != (new_gx, new_gy, new_gz):
+                    self.adapter.set_block(old_gx, old_gy, old_gz, "minecraft:air")
+                self.adapter.set_block(new_gx, new_gy, new_gz, body.block_id)
+                body.active = False
+                continue
+
+            if (old_gx, old_gy, old_gz) != (new_gx, new_gy, new_gz):
+                self.adapter.set_block(old_gx, old_gy, old_gz, "minecraft:air")
+                self.adapter.set_block(new_gx, new_gy, new_gz, body.block_id)
+                body.grid_pos = (new_gx, new_gy, new_gz)
+
+            ck = (new_gx >> 4, new_gz >> 4)
+            self.chunk_energy[ck] = self.chunk_energy.get(ck, 0.0) + body.energy()
+
+        self.bodies = [b for b in self.bodies if b.active]
+
+
+adapter = WorldAdapter()
+manager = PhysicsManager(adapter)
+
+
+@events.player_join
+def on_join(player):
+    adapter.bind(player)
+    player.send_message("§a[Newton Physics] Движок готов! Сломай нижний блок башни.")
+
+
+@events.block_break
+def on_break(player, pos, block):
+    adapter.bind(player)
+    bx = int(pos.x() if callable(pos.x) else pos.x)
+    by = int(pos.y() if callable(pos.y) else pos.y)
+    bz = int(pos.z() if callable(pos.z) else pos.z)
+    manager.on_block_broken(bx, by, bz)
+    if manager.bodies:
+        player.send_actionbar("§eОбрушение! Падает блоков: " + str(len(manager.bodies)))
+
+
+@events.server_tick
+def on_tick(server):
+    manager.tick()
