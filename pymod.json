@@ -1,0 +1,8 @@
+{
+  "id": "Physics_core",
+  "name": "Physics_core,
+  "version": "0.0.1",
+  "api_version": 1,
+  "entrypoint": "src/main.py",
+  "permissions": []
+}
