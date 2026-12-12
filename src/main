@@ -1,28 +1,152 @@
-import json
+from collections import deque, defaultdict
 import math
-from collections import deque
+import random
 import pythonmod
 from pythonmod import events
 
-GRAVITY = -9.8
-AIR_DRAG = 0.98
-DT = 0.05
-MAX_BFS = 64
-GROUND_Y = -60
+# ==============================================================================
+# ОКНО 1 ИЗ 4: КОНСТАНТЫ, МАТЕРИАЛЫ И АДАПТЕР МИРА (v0.1.0 ALPHA)
+# ==============================================================================
 
+GRAVITY = -9.8
+AIR_DRAG = 0.05
+DT = 0.05
+GROUND_Y = -64
+MAX_BFS = 96
+MAX_TREE_BFS = 220
+
+# Пороги энергетических и массовых явлений
+SURGE_ENERGY_THRESHOLD = 450.0   # Порог U (кДж) для сейсмического всплеска и разрушения чанка
+DESERT_ENERGY_THRESHOLD = 180.0  # Порог U (кДж) для начала опустынивания
+
+BIOME_CAVE_FACTOR = {
+    "ocean": 0.65,
+    "mountains": 0.88,
+    "forest": 0.82,
+    "plains": 0.84,
+    "desert": 0.86,
+}
+
+BLOCK_MASS = {
+    "minecraft:sand": 1.6,
+    "minecraft:red_sand": 1.6,
+    "minecraft:gravel": 1.8,
+    "minecraft:dirt": 1.5,
+    "minecraft:grass_block": 1.5,
+    "minecraft:oak_planks": 0.65,
+    "minecraft:glass": 2.5,
+    "minecraft:ice": 0.92,
+    "minecraft:cobblestone": 2.6,
+    "minecraft:stone": 2.7,
+    "minecraft:deepslate": 3.0,
+    "minecraft:iron_block": 7.87,
+    "minecraft:gold_block": 19.32,
+    "minecraft:obsidian": 2.6,
+    "minecraft:slime_block": 1.1,
+}
+
+BLOCK_RESTITUTION = {
+    "minecraft:slime_block": 0.85,
+    "minecraft:oak_planks": 0.45,
+    "minecraft:sand": 0.08,
+    "minecraft:gravel": 0.10,
+    "minecraft:dirt": 0.12,
+    "minecraft:grass_block": 0.12,
+}
+
+SURFACE_STRENGTH_KJ = {
+    "minecraft:bedrock": None,
+    "minecraft:obsidian": 500.0,
+    "minecraft:iron_block": 350.0,
+    "minecraft:gold_block": 250.0,
+    "minecraft:deepslate": 75.0,
+    "minecraft:stone": 55.0,
+    "minecraft:cobblestone": 45.0,
+    "minecraft:oak_planks": 28.0,
+    "minecraft:dirt": 16.0,
+    "minecraft:grass_block": 16.0,
+    "minecraft:sand": 12.0,
+    "minecraft:red_sand": 12.0,
+    "minecraft:gravel": 14.0,
+    "minecraft:ice": 10.0,
+    "minecraft:glass": 8.0,
+}
+
+NON_SOLID_EXACT = {
+    "minecraft:air", "minecraft:cave_air", "minecraft:void_air",
+    "minecraft:water", "minecraft:lava", "minecraft:bubble_column",
+    "minecraft:fire", "minecraft:soul_fire", "minecraft:light",
+    "minecraft:short_grass", "minecraft:tall_grass", "minecraft:fern",
+    "minecraft:large_fern", "minecraft:dead_bush", "minecraft:seagrass",
+    "minecraft:tall_seagrass", "minecraft:kelp", "minecraft:vine",
+    "minecraft:snow", "minecraft:torch", "minecraft:wall_torch",
+    "minecraft:rail", "minecraft:powered_rail", "minecraft:ladder",
+}
+
+NON_SOLID_SUFFIXES = (
+    "_sapling", "_carpet", "_button", "_pressure_plate",
+    "_sign", "_wall_sign", "_banner", "_coral", "_candles",
+)
+
+def is_non_solid(bid):
+    if not bid or bid in NON_SOLID_EXACT:
+        return True
+    for sfx in NON_SOLID_SUFFIXES:
+        if bid.endswith(sfx):
+            return True
+    return False
+
+def is_tree(bid):
+    return (
+        bid.endswith("_log") or bid.endswith("_wood")
+        or bid.endswith("_stem") or bid.endswith("_leaves")
+    )
+
+def is_leaf(bid):
+    return bid.endswith("_leaves")
+
+def get_mass(bid):
+    if is_leaf(bid):
+        return 0.15
+    if is_tree(bid):
+        return 0.75
+    return BLOCK_MASS.get(bid, 2.5)
+
+def get_surface_strength(bid):
+    if bid in SURFACE_STRENGTH_KJ:
+        return SURFACE_STRENGTH_KJ[bid]
+    if is_leaf(bid):
+        return 6.0
+    if is_tree(bid) or bid.endswith("_planks"):
+        return 26.0
+    return 50.0
 
 class WorldAdapter:
+    __slots__ = ("world",)
+
     def __init__(self):
         self.world = None
 
-    def bind(self, player):
-        if self.world is None:
+    def bind(self, player=None, server=None):
+        if self.world is not None:
+            return
+        if player is not None:
             w = player.world() if callable(player.world) else player.world
-            is_cli = w.is_client() if callable(w.is_client) else w.is_client
-            if not is_cli:
-                self.world = w
+            if w is not None:
+                is_cli = w.is_client() if callable(w.is_client) else w.is_client
+                if not is_cli:
+                    self.world = w
+                    return
+        if server is not None:
+            try:
+                worlds = server.worlds() if callable(server.worlds) else server.worlds
+                for w in worlds:
+                    self.world = w
+                    break
+            except Exception:
+                pass
 
-    def get_block_id(self, x, y, z):
+    def get_block(self, x, y, z):
         if not self.world:
             return "minecraft:air"
         try:
@@ -32,170 +156,712 @@ class WorldAdapter:
             if isinstance(b, str):
                 return b
             return str(b.id() if callable(b.id) else b.id)
-        except Exception as e:
-            pythonmod.warn("get_block error: " + str(e))
+        except Exception:
             return "minecraft:air"
 
-    def is_solid(self, x, y, z):
-        if y <= GROUND_Y:
-            return True
-        bid = self.get_block_id(x, y, z)
-        return bid not in (
-            "minecraft:air",
-            "minecraft:cave_air",
-            "minecraft:void_air",
-            "minecraft:water",
-            "minecraft:lava"
-        )
-
-    def set_block(self, x, y, z, block_id):
+    def set_block(self, x, y, z, bid):
         if not self.world:
             return
         try:
-            self.world.set_block(int(x), int(y), int(z), str(block_id))
+            self.world.set_block(int(x), int(y), int(z), str(bid))
         except Exception as e:
             pythonmod.warn("set_block error: " + str(e))
 
+    def is_solid(self, x, y, z, ignored=None):
+        if y <= GROUND_Y:
+            return True
+        if ignored and (int(x), int(y), int(z)) in ignored:
+            return False
+        return not is_non_solid(self.get_block(x, y, z))
 
-class PhysicsBody:
-    def __init__(self, x, y, z, block_id="minecraft:cobblestone", mass=2.5, vx=0.0, vy=0.0, vz=0.0):
-        self.pos = [float(x), float(y), float(z)]
-        self.grid_pos = (int(x), int(y), int(z))
-        self.vel = [float(vx), float(vy), float(vz)]
-        self.mass = float(mass)
-        self.block_id = str(block_id)
+    def get_entities(self):
+        if not self.world:
+            return []
+        try:
+            ents = self.world.entities() if callable(self.world.entities) else getattr(self.world, "entities", [])
+            return list(ents) if ents else []
+        except Exception:
+            return []
+
+    def find_surface_y(self, x, z, start_y=120):
+        for y in range(int(start_y), GROUND_Y, -2):
+            bid = self.get_block(x, y, z)
+            if not is_non_solid(bid) and not is_leaf(bid):
+                return y
+        return 64
+# ==============================================================================
+# ОКНО 2 ИЗ 4: ФИЗИЧЕСКОЕ ЯДРО (НЬЮТОН II/III, ЭНЕРГИЯ И МАССА ЧАНКА)
+# ==============================================================================
+
+class Body:
+    """Материальное тело (масса в тоннах, энергия в кДж)."""
+    __slots__ = ("uid", "pos", "vel", "force", "mass", "inv_mass", "restitution", "is_ent", "payload", "active", "dirty")
+
+    def __init__(self, uid, pos, mass, restitution=0.25, is_ent=False, payload=None):
+        self.uid = uid
+        self.pos = [float(pos[0]), float(pos[1]), float(pos[2])]
+        self.vel = [0.0, 0.0, 0.0]
+        self.force = [0.0, 0.0, 0.0]
+        self.mass = max(0.0005, float(mass))
+        self.inv_mass = 1.0 / self.mass
+        self.restitution = float(restitution)
+        self.is_ent = is_ent
+        self.payload = payload
         self.active = True
+        self.dirty = False
 
-    def apply_force(self, fx, fy, fz):
-        # 2-й закон Ньютона: a = F / m
-        self.vel[0] += (fx / self.mass) * DT
-        self.vel[1] += (fy / self.mass) * DT
-        self.vel[2] += (fz / self.mass) * DT
+    def add_force(self, fx, fy, fz):
+        self.force[0] += fx
+        self.force[1] += fy
+        self.force[2] += fz
 
-    def step(self):
-        self.apply_force(0.0, self.mass * GRAVITY, 0.0)
-        self.vel = [v * AIR_DRAG for v in self.vel]
-        self.pos[0] += self.vel[0] * DT
-        self.pos[1] += self.vel[1] * DT
-        self.pos[2] += self.vel[2] * DT
+    def apply_impulse(self, ix, iy, iz):
+        self.vel[0] += ix * self.inv_mass
+        self.vel[1] += iy * self.inv_mass
+        self.vel[2] += iz * self.inv_mass
+        self.dirty = True
 
-    def energy(self):
-        v_sq = self.vel[0]**2 + self.vel[1]**2 + self.vel[2]**2
-        ek = 0.5 * self.mass * v_sq
-        ep = self.mass * abs(GRAVITY) * max(0.0, self.pos[1] - GROUND_Y)
-        return ek + ep
+    def ek(self):
+        return 0.5 * self.mass * (self.vel[0] ** 2 + self.vel[1] ** 2 + self.vel[2] ** 2)
 
+    def ep(self):
+        h = self.pos[1] - GROUND_Y
+        return self.mass * abs(GRAVITY) * (h if h > 0.0 else 0.0)
 
-class PhysicsManager:
-    def __init__(self, adapter):
+class ChunkLawState:
+    """Паспорт чанка: сохранение массы (M = const) и энергии (Ep + Ek + U = const)."""
+    __slots__ = ("cx", "cz", "biome", "base_mass", "current_mass", "ep", "ek", "u", "desert_stage", "surge_count")
+
+    def __init__(self, cx, cz, biome, base_mass):
+        self.cx = cx
+        self.cz = cz
+        self.biome = biome
+        self.base_mass = float(base_mass)
+        self.current_mass = float(base_mass)
+        self.ep = 0.0
+        self.ek = 0.0
+        self.u = 0.0
+        self.desert_stage = 0
+        self.surge_count = 0
+
+    def mass_deficit_ratio(self):
+        if self.base_mass <= 1.0:
+            return 0.0
+        return max(0.0, (self.base_mass - self.current_mass) / self.base_mass)
+
+    def is_unstable(self):
+        return self.mass_deficit_ratio() > 0.015 or self.u > 250.0
+
+class PhysicsCore:
+    """Ядро законов: Гравитация, Ньютон II/III, Сохранение энергии и массы."""
+    __slots__ = ("bodies", "chunks")
+
+    def __init__(self):
+        self.bodies = {}
+        self.chunks = {}
+
+    def get_chunk(self, cx, cz):
+        return self.chunks.get((int(cx), int(cz)))
+
+    def register_chunk(self, cx, cz, biome, base_mass):
+        ck = (int(cx), int(cz))
+        if ck not in self.chunks:
+            self.chunks[ck] = ChunkLawState(cx, cz, biome, base_mass)
+        return self.chunks[ck]
+
+    def transfer_mass(self, from_x, from_z, to_x, to_z, mass_t):
+        if from_x is not None and from_z is not None:
+            c1 = self.get_chunk(int(math.floor(from_x)) >> 4, int(math.floor(from_z)) >> 4)
+            if c1:
+                c1.current_mass = max(0.0, c1.current_mass - mass_t)
+        if to_x is not None and to_z is not None:
+            c2 = self.get_chunk(int(math.floor(to_x)) >> 4, int(math.floor(to_z)) >> 4)
+            if c2:
+                c2.current_mass += mass_t
+
+    def add_heat(self, x, z, energy_kj):
+        if energy_kj > 0.0:
+            c = self.get_chunk(int(math.floor(x)) >> 4, int(math.floor(z)) >> 4)
+            if c:
+                c.u += energy_kj
+
+    def step(self, dt):
+        for c in self.chunks.values():
+            c.ep = 0.0
+            c.ek = 0.0
+
+        active = [b for b in self.bodies.values() if b.active]
+        if not active:
+            return
+
+        # 1. Третий закон Ньютона (F_12 = -F_21)
+        grid = defaultdict(list)
+        for idx, b in enumerate(active):
+            grid[(int(math.floor(b.pos[0])), int(math.floor(b.pos[1])), int(math.floor(b.pos[2])))].append(idx)
+
+        for (gx, gy, gz), idxs in grid.items():
+            neigh = []
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        lst = grid.get((gx + dx, gy + dy, gz + dz))
+                        if lst:
+                            neigh.extend(lst)
+
+            for i in idxs:
+                a = active[i]
+                for j in neigh:
+                    if j <= i:
+                        continue
+                    b = active[j]
+                    if a.is_ent and b.is_ent:
+                        continue
+
+                    dx = b.pos[0] - a.pos[0]
+                    dy = b.pos[1] - a.pos[1]
+                    dz = b.pos[2] - a.pos[2]
+                    if abs(dx) < 0.92 and abs(dy) < 1.1 and abs(dz) < 0.92:
+                        dist = math.sqrt(dx * dx + dy * dy + dz * dz) + 1e-5
+                        nx, ny, nz = dx / dist, dy / dist, dz / dist
+                        rv_n = (b.vel[0] - a.vel[0]) * nx + (b.vel[1] - a.vel[1]) * ny + (b.vel[2] - a.vel[2]) * nz
+                        if rv_n >= 0.0:
+                            continue
+
+                        ek0 = a.ek() + b.ek()
+                        e = 0.5 * (a.restitution + b.restitution)
+                        j_imp = -(1.0 + e) * rv_n / (a.inv_mass + b.inv_mass)
+                        ix, iy, iz = j_imp * nx, j_imp * ny, j_imp * nz
+
+                        a.apply_impulse(-ix, -iy, -iz)
+                        b.apply_impulse(ix, iy, iz)
+
+                        loss = ek0 - (a.ek() + b.ek())
+                        if loss > 0.0:
+                            self.add_heat(a.pos[0], a.pos[2], loss)
+
+        # 2. Второй закон Ньютона (a = F / m) и Гравитация
+        for b in active:
+            c = self.get_chunk(int(math.floor(b.pos[0])) >> 4, int(math.floor(b.pos[2])) >> 4)
+            if not b.is_ent:
+                b.add_force(0.0, b.mass * GRAVITY, 0.0)
+                fx, fy, fz = -AIR_DRAG * b.vel[0], -AIR_DRAG * b.vel[1], -AIR_DRAG * b.vel[2]
+                b.add_force(fx, fy, fz)
+
+                b.vel[0] += (b.force[0] * b.inv_mass) * dt
+                b.vel[1] += (b.force[1] * b.inv_mass) * dt
+                b.vel[2] += (b.force[2] * b.inv_mass) * dt
+
+                b.pos[0] += b.vel[0] * dt
+                b.pos[1] += b.vel[1] * dt
+                b.pos[2] += b.vel[2] * dt
+
+                if c:
+                    c.u += abs(fx * b.vel[0] + fy * b.vel[1] + fz * b.vel[2]) * dt
+            else:
+                if abs(b.force[0]) > 0.01 or abs(b.force[1]) > 0.01 or abs(b.force[2]) > 0.01:
+                    b.vel[0] += (b.force[0] * b.inv_mass) * dt
+                    b.vel[1] += (b.force[1] * b.inv_mass) * dt
+                    b.vel[2] += (b.force[2] * b.inv_mass) * dt
+                    b.dirty = True
+
+            b.force = [0.0, 0.0, 0.0]
+            if c:
+                c.ep += b.ep()
+                c.ek += b.ek()
+# ==============================================================================
+# ОКНО 3 ИЗ 4: ЗОНДЫ МАССЫ, ЭНЕРГЕТИЧЕСКИЕ ВСПЛЕСКИ И ОПУСТЫНИВАНИЕ
+# ==============================================================================
+
+class WorldEngine:
+    __slots__ = ("adapter", "core", "blocks", "ent_uids", "next_id", "tick_cnt", "broken_cooldown")
+
+    def __init__(self, adapter, core):
         self.adapter = adapter
-        self.bodies = []
-        self.chunk_energy = {}
+        self.core = core
+        self.blocks = {}
+        self.ent_uids = set()
+        self.next_id = 1
+        self.tick_cnt = 0
+        self.broken_cooldown = {}
 
-    def find_floating_cluster(self, start_pos):
+    def ensure_chunk_surveyed(self, cx, cz, ref_y=64):
+        existing = self.core.get_chunk(cx, cz)
+        if existing is not None:
+            return existing
+
+        bx, bz = cx << 4, cz << 4
+        probes = ((3, 3), (12, 3), (3, 12), (12, 12))
+        heights = []
+        cave_air_hits = 0
+        water_hits = 0
+        sand_hits = 0
+        tree_hits = 0
+
+        for dx, dz in probes:
+            px, pz = bx + dx, bz + dz
+            surf_y = self.adapter.find_surface_y(px, pz, max(ref_y + 20, 80))
+            heights.append(surf_y)
+
+            top_bid = self.adapter.get_block(px, surf_y, pz)
+            if top_bid in ("minecraft:sand", "minecraft:red_sand"):
+                sand_hits += 1
+            elif is_tree(top_bid) or is_tree(self.adapter.get_block(px, surf_y + 1, pz)):
+                tree_hits += 1
+
+            for sy in range(surf_y - 2, GROUND_Y, -6):
+                b = self.adapter.get_block(px, sy, pz)
+                if b == "minecraft:water":
+                    water_hits += 1
+                elif b in ("minecraft:air", "minecraft:cave_air"):
+                    cave_air_hits += 1
+
+        avg_h = sum(heights) / 4.0
+        if water_hits >= 4:
+            biome = "ocean"
+        elif sand_hits >= 2:
+            biome = "desert"
+        elif avg_h > 85:
+            biome = "mountains"
+        elif tree_hits >= 2:
+            biome = "forest"
+        else:
+            biome = "plains"
+
+        k_biome = BIOME_CAVE_FACTOR.get(biome, 0.84)
+        cave_penalty = min(0.25, cave_air_hits * 0.012)
+        effective_k = max(0.45, k_biome - cave_penalty)
+
+        column_h = max(1.0, (avg_h - GROUND_Y) - 3.0)
+        base_mass = 16.0 * 16.0 * column_h * effective_k * 2.55
+
+        return self.core.register_chunk(cx, cz, biome, base_mass)
+
+    def step_energy_surge(self, chunk_state):
+        """
+        Механика разрушения чанка от энергетического всплеска (U > SURGE_ENERGY_THRESHOLD):
+        1) Разряжает 35% накопленной внутренней энергии U.
+        2) Генерирует ударную волну (импульс отдачи) на сущности в радиусе эпицентра.
+        3) Выбивает очаг 3x3 в породе чанка и запускает обвал окружающих сводов.
+        """
+        if chunk_state.u <= SURGE_ENERGY_THRESHOLD:
+            return
+
+        released_kj = chunk_state.u * 0.35
+        chunk_state.u -= released_kj
+        chunk_state.surge_count += 1
+
+        bx = (chunk_state.cx << 4) + random.randint(2, 13)
+        bz = (chunk_state.cz << 4) + random.randint(2, 13)
+        surf_y = self.adapter.find_surface_y(bx, bz, 110)
+        # Эпицентр всплеска возникает в толще породы под поверхностью или в пещере
+        epicenter_y = random.randint(max(GROUND_Y + 6, surf_y - 25), surf_y)
+
+        # 1. Ударная волна по сущностям в зоне всплеска (2-й и 3-й законы Ньютона)
+        for uid in self.ent_uids:
+            b = self.core.bodies.get(uid)
+            if not b:
+                continue
+            dx = b.pos[0] - bx
+            dy = b.pos[1] - epicenter_y
+            dz = b.pos[2] - bz
+            dist_sq = dx * dx + dy * dy + dz * dz
+            if 0.01 < dist_sq < 144.0:  # Радиус ударной волны 12 блоков
+                dist = math.sqrt(dist_sq)
+                force_mag = (released_kj * 2.5) / dist
+                b.add_force((dx / dist) * force_mag, force_mag * 0.85, (dz / dist) * force_mag)
+
+        # 2. Разрушение породы в эпицентре всплеска (очаг 3x2x3)
+        for dx in (-1, 0, 1):
+            for dy in (0, 1):
+                for dz in (-1, 0, 1):
+                    tx, ty, tz = bx + dx, epicenter_y + dy, bz + dz
+                    if ty <= GROUND_Y + 1:
+                        continue
+                    bid = self.adapter.get_block(tx, ty, tz)
+                    strength = get_surface_strength(bid)
+                    if not is_non_solid(bid) and strength is not None and released_kj > strength:
+                        self.core.transfer_mass(tx, tz, None, None, get_mass(bid))
+                        self.adapter.set_block(tx, ty, tz, "minecraft:air")
+
+        # 3. Запуск обвала вокруг образовавшейся полости
+        self.collapse_from(bx, epicenter_y, bz)
+
+    def step_desertification(self, chunk_state):
+        deficit = chunk_state.mass_deficit_ratio()
+        if deficit < 0.008 and chunk_state.u < DESERT_ENERGY_THRESHOLD:
+            return
+
+        chunk_state.desert_stage = 2 if (deficit > 0.025 or chunk_state.u > DESERT_ENERGY_THRESHOLD * 1.8) else 1
+        bx, bz = chunk_state.cx << 4, chunk_state.cz << 4
+
+        for _ in range(2):
+            rx = bx + random.randint(0, 15)
+            rz = bz + random.randint(0, 15)
+            sy = self.adapter.find_surface_y(rx, rz, 110)
+            bid = self.adapter.get_block(rx, sy, rz)
+            above = self.adapter.get_block(rx, sy + 1, rz)
+
+            if is_leaf(above) or above in ("minecraft:short_grass", "minecraft:tall_grass", "minecraft:fern"):
+                self.adapter.set_block(rx, sy + 1, rz, "minecraft:air")
+                self.core.transfer_mass(rx, rz, None, None, get_mass(above))
+
+            if bid == "minecraft:grass_block":
+                self.adapter.set_block(rx, sy, rz, "minecraft:dirt")
+            elif bid == "minecraft:dirt" and chunk_state.desert_stage >= 2:
+                self.adapter.set_block(rx, sy, rz, "minecraft:sand")
+                self.core.transfer_mass(rx, rz, rx, rz, 0.1)
+
+    def inspect_unstable_structures(self, chunk_state):
+        bx, bz = chunk_state.cx << 4, chunk_state.cz << 4
+        checks = 4 if chunk_state.is_unstable() else 1
+
+        for _ in range(checks):
+            rx = bx + random.randint(0, 15)
+            rz = bz + random.randint(0, 15)
+            surf_y = self.adapter.find_surface_y(rx, rz, 110)
+            ry = random.randint(max(GROUND_Y + 4, surf_y - 35), surf_y + 8)
+
+            bid = self.adapter.get_block(rx, ry, rz)
+            if is_non_solid(bid):
+                continue
+
+            if not self.adapter.is_solid(rx, ry - 1, rz) and not self.adapter.is_solid(rx, ry - 2, rz):
+                side_supports = 0
+                for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    if self.adapter.is_solid(rx + dx, ry, rz + dz) and self.adapter.is_solid(rx + dx, ry - 1, rz + dz):
+                        side_supports += 1
+                if side_supports == 0:
+                    self.collapse_from(rx, ry, rz)
+                    return
+
+    def sync_entities(self):
+        if not self.blocks and (self.tick_cnt % 3 != 0):
+            return
+
+        cur = set()
+        for ent in self.adapter.get_entities():
+            try:
+                epos = ent.pos() if callable(ent.pos) else ent.pos
+                ex = float(epos.x() if callable(epos.x) else epos.x)
+                ey = float(epos.y() if callable(epos.y) else epos.y)
+                ez = float(epos.z() if callable(epos.z) else epos.z)
+            except Exception:
+                continue
+
+            uid = "ent_" + str(id(ent))
+            for attr in ("uuid", "get_uuid", "id", "get_id"):
+                val = getattr(ent, attr, None)
+                if val is not None:
+                    try:
+                        res = val() if callable(val) else val
+                        if res is not None:
+                            uid = "ent_" + str(res)
+                            break
+                    except Exception:
+                        pass
+
+            cur.add(uid)
+            b = self.core.bodies.get(uid)
+            if b is None:
+                b = Body(uid, (ex, ey + 0.9, ez), 0.07, restitution=0.2, is_ent=True, payload=ent)
+                self.core.bodies[uid] = b
+            else:
+                b.pos = [ex, ey + 0.9, ez]
+                b.payload = ent
+
+            evel = ent.velocity() if callable(getattr(ent, "velocity", None)) else getattr(ent, "velocity", None)
+            if evel is not None:
+                try:
+                    b.vel = [
+                        float(evel.x() if callable(evel.x) else evel.x) * 20.0,
+                        float(evel.y() if callable(evel.y) else evel.y) * 20.0,
+                        float(evel.z() if callable(evel.z) else evel.z) * 20.0,
+                    ]
+                except Exception:
+                    pass
+
+        for old in (self.ent_uids - cur):
+            self.core.bodies.pop(old, None)
+        self.ent_uids = cur
+# ==============================================================================
+# ОКНО 4 ИЗ 4: ПРОБИТИЕ ПОВЕРХНОСТИ, ОБВАЛЫ И СОБЫТИЯ ИГРЫ (v0.1.0 ALPHA)
+# ==============================================================================
+
+    def _break_surface_block(self, gx, gy, gz):
+        if gy <= GROUND_Y + 1:
+            return
+        bid = self.adapter.get_block(gx, gy, gz)
+        if is_non_solid(bid) or bid == "minecraft:bedrock":
+            return
+        self.core.transfer_mass(gx, gz, None, None, get_mass(bid))
+        self.adapter.set_block(gx, gy, gz, "minecraft:air")
+
+    def apply_world(self):
+        for uid in list(self.ent_uids):
+            b = self.core.bodies.get(uid)
+            if b and b.dirty and b.payload:
+                try:
+                    if hasattr(b.payload, "set_velocity"):
+                        b.payload.set_velocity(b.vel[0] * DT, b.vel[1] * DT, b.vel[2] * DT)
+                    mom = math.sqrt(b.vel[0] ** 2 + b.vel[1] ** 2 + b.vel[2] ** 2) * (b.mass * 1000.0)
+                    if mom > 180.0 and hasattr(b.payload, "hurt"):
+                        b.payload.hurt(min(20.0, mom / 60.0))
+                except Exception:
+                    pass
+                b.dirty = False
+
+        if not self.blocks:
+            return
+
+        occupied = set()
+        for rec in self.blocks.values():
+            occupied.add(rec["grid"])
+
+        for uid, rec in list(self.blocks.items()):
+            b = self.core.bodies.get(uid)
+            if not b or not b.active:
+                continue
+
+            ox, oy, oz = rec["grid"]
+            occupied.discard((ox, oy, oz))
+
+            nx = int(round(b.pos[0]))
+            ny = int(round(b.pos[1]))
+            nz = int(round(b.pos[2]))
+
+            hit = (nx, ny, nz) != (ox, oy, oz) and self.adapter.is_solid(nx, ny, nz, occupied)
+
+            if hit and ny < oy and b.vel[1] < 0.0:
+                surf_bid = self.adapter.get_block(nx, ny, nz)
+                surf_strength = get_surface_strength(surf_bid)
+                ek_before = b.ek()
+
+                if surf_strength is not None and ek_before > surf_strength:
+                    self.core.add_heat(ox, oz, surf_strength)
+                    self._break_surface_block(nx, ny, nz)
+
+                    if ek_before > 85.0:
+                        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                            nb_id = self.adapter.get_block(nx + dx, ny, nz + dz)
+                            nb_str = get_surface_strength(nb_id)
+                            if nb_str is not None and ek_before * 0.4 > nb_str:
+                                self._break_surface_block(nx + dx, ny, nz + dz)
+
+                    rem_ek = ek_before - surf_strength
+                    ratio = math.sqrt(rem_ek / max(ek_before, 1e-5))
+                    b.vel[0] *= ratio
+                    b.vel[1] *= ratio
+                    b.vel[2] *= ratio
+
+                    self.adapter.set_block(ox, oy, oz, rec["replaced"])
+                    rec["replaced"] = "minecraft:air"
+                    self.adapter.set_block(nx, ny, nz, rec["bid"])
+                    rec["grid"] = (nx, ny, nz)
+                    occupied.add(rec["grid"])
+                    self.collapse_from(nx, ny, nz)
+                    continue
+
+                e = 0.5 * (b.restitution + BLOCK_RESTITUTION.get(surf_bid, 0.25))
+                vy_new = -b.vel[1] * e
+
+                if abs(vy_new) > 0.5:
+                    b.vel[1] = vy_new
+                    b.vel[0] *= 0.65
+                    b.vel[2] *= 0.65
+                    b.pos[1] = float(oy)
+                    self.core.add_heat(ox, oz, max(0.0, ek_before - b.ek()))
+                    occupied.add((ox, oy, oz))
+                    continue
+
+                self.core.add_heat(ox, oz, ek_before)
+                self.adapter.set_block(ox, oy, oz, rec["bid"])
+                self.core.transfer_mass(None, None, ox, oz, b.mass)
+
+                b.active = False
+                self.core.bodies.pop(uid, None)
+                del self.blocks[uid]
+                continue
+
+            if hit:
+                b.pos = [float(ox), float(oy), float(oz)]
+                b.vel[0] = -b.vel[0] * b.restitution
+                b.vel[2] = -b.vel[2] * b.restitution
+                occupied.add((ox, oy, oz))
+                continue
+
+            if (nx, ny, nz) != (ox, oy, oz):
+                self.adapter.set_block(ox, oy, oz, rec["replaced"])
+                rec["replaced"] = self.adapter.get_block(nx, ny, nz)
+                self.adapter.set_block(nx, ny, nz, rec["bid"])
+                rec["grid"] = (nx, ny, nz)
+
+            occupied.add(rec["grid"])
+
+    def on_player_broke_block(self, bx, by, bz, block_obj=None):
+        pos_key = (bx, by, bz)
+        unlock_tick = self.broken_cooldown.get(pos_key, 0)
+
+        if self.tick_cnt < unlock_tick:
+            if not is_non_solid(self.adapter.get_block(bx, by, bz)):
+                self.adapter.set_block(bx, by, bz, "minecraft:air")
+            return None
+
+        self.broken_cooldown[pos_key] = self.tick_cnt + 40
+
+        broken_id = self.adapter.get_block(bx, by, bz)
+        if is_non_solid(broken_id) and block_obj is not None:
+            try:
+                bid_val = block_obj.id() if callable(getattr(block_obj, "id", None)) else getattr(block_obj, "id", None)
+                if bid_val:
+                    broken_id = str(bid_val)
+            except Exception:
+                pass
+
+        self.adapter.set_block(bx, by, bz, "minecraft:air")
+
+        cx, cz = bx >> 4, bz >> 4
+        st = self.ensure_chunk_surveyed(cx, cz, by)
+
+        if not is_non_solid(broken_id):
+            self.core.transfer_mass(bx, bz, None, None, get_mass(broken_id))
+
+        self.collapse_from(bx, by, bz)
+        return st
+
+    def collapse_from(self, bx, by, bz):
+        to_detach = set()
+        for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+            nb = (bx + dx, by + dy, bz + dz)
+            if nb not in to_detach and self.adapter.is_solid(*nb):
+                to_detach.update(self._find_cluster(nb, to_detach))
+
+        tvx, tvz = random.uniform(-0.8, 0.8), random.uniform(-0.8, 0.8)
+        for x, y, z in to_detach:
+            bid = self.adapter.get_block(x, y, z)
+            self.adapter.set_block(x, y, z, "minecraft:air")
+            m = get_mass(bid)
+            rest = BLOCK_RESTITUTION.get(bid, 0.25)
+
+            self.core.transfer_mass(x, z, None, None, m)
+
+            uid = "blk_" + str(self.next_id)
+            self.next_id += 1
+            body = Body(uid, (x, y, z), m, restitution=rest, is_ent=False, payload=bid)
+            if is_tree(bid):
+                body.vel[0] = tvx
+                body.vel[2] = tvz
+
+            self.core.bodies[uid] = body
+            self.blocks[uid] = {"grid": (x, y, z), "bid": bid, "replaced": "minecraft:air"}
+
+    def _find_cluster(self, start, marked):
+        sid = self.adapter.get_block(*start)
+        tree = is_tree(sid)
+        limit = MAX_TREE_BFS if tree else MAX_BFS
         visited = set()
-        queue = deque([start_pos])
+        q = deque([start])
 
-        while queue:
-            pos = queue.popleft()
-            if pos in visited:
+        while q:
+            pos = q.popleft()
+            if pos in visited or pos in marked:
                 continue
             visited.add(pos)
 
-            if pos[1] <= GROUND_Y or len(visited) > MAX_BFS:
-                return []
+            if pos[1] <= GROUND_Y or len(visited) > limit:
+                return set() if tree else self._find_overhang(start, marked)
 
+            cur_leaf = is_leaf(self.adapter.get_block(*pos))
             for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
                 nxt = (pos[0] + dx, pos[1] + dy, pos[2] + dz)
-                if nxt not in visited and self.adapter.is_solid(*nxt):
-                    queue.append(nxt)
-
-        return list(visited)
-
-    def on_block_broken(self, bx, by, bz):
-        for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
-            neighbor = (bx + dx, by + dy, bz + dz)
-            if self.adapter.is_solid(*neighbor):
-                cluster = self.find_floating_cluster(neighbor)
-                for cx, cy, cz in cluster:
-                    bid = self.adapter.get_block_id(cx, cy, cz)
-                    self.adapter.set_block(cx, cy, cz, "minecraft:air")
-                    self.bodies.append(PhysicsBody(cx, cy, cz, block_id=bid))
-
-    def resolve_collisions(self):
-        # 3-й закон Ньютона: взаимный обмен импульсом при столкновении
-        n = len(self.bodies)
-        for i in range(n):
-            for j in range(i + 1, n):
-                a = self.bodies[i]
-                b = self.bodies[j]
-                if not (a.active and b.active):
+                if nxt in visited or nxt in marked:
                     continue
-                if (abs(a.pos[0] - b.pos[0]) < 0.95 and
-                    abs(a.pos[1] - b.pos[1]) < 0.95 and
-                    abs(a.pos[2] - b.pos[2]) < 0.95):
-                    rel_vy = b.vel[1] - a.vel[1]
-                    if rel_vy < 0:
-                        impulse = -1.35 * rel_vy / (1.0 / a.mass + 1.0 / b.mass)
-                        a.vel[1] -= impulse / a.mass
-                        b.vel[1] += impulse / b.mass
+                nid = self.adapter.get_block(*nxt)
+                if is_non_solid(nid):
+                    continue
+                if tree and cur_leaf and dy == -1 and not is_tree(nid):
+                    continue
+                q.append(nxt)
+        return visited
+
+    def _find_overhang(self, start, marked):
+        sx, sy, sz = start
+        visited = set()
+        q = deque([start])
+        while q:
+            px, py, pz = q.popleft()
+            if (px, py, pz) in visited or (px, py, pz) in marked:
+                continue
+            if abs(px - sx) > 4 or abs(py - sy) > 3 or abs(pz - sz) > 4:
+                continue
+            if self.adapter.is_solid(px, py - 1, pz) and self.adapter.is_solid(px, py - 2, pz) and self.adapter.is_solid(px, py - 3, pz):
+                return set()
+            visited.add((px, py, pz))
+            if len(visited) > 24:
+                return set()
+            for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+                nxt = (px + dx, py + dy, pz + dz)
+                if nxt not in visited and nxt not in marked and self.adapter.is_solid(*nxt):
+                    q.append(nxt)
+        return visited
 
     def tick(self):
-        if not self.bodies:
-            return
+        self.tick_cnt += 1
+        self.sync_entities()
+        self.core.step(DT)
+        self.apply_world()
 
-        self.chunk_energy.clear()
-        self.resolve_collisions()
+        if self.tick_cnt % 100 == 0 and self.broken_cooldown:
+            now = self.tick_cnt
+            self.broken_cooldown = {k: v for k, v in self.broken_cooldown.items() if v > now}
 
-        for body in self.bodies:
-            if not body.active:
-                continue
-
-            old_gx, old_gy, old_gz = body.grid_pos
-            body.step()
-            new_gx = int(round(body.pos[0]))
-            new_gy = int(round(body.pos[1]))
-            new_gz = int(round(body.pos[2]))
-
-            if self.adapter.is_solid(new_gx, new_gy - 1, new_gz) and body.vel[1] <= 0:
-                if (old_gx, old_gy, old_gz) != (new_gx, new_gy, new_gz):
-                    self.adapter.set_block(old_gx, old_gy, old_gz, "minecraft:air")
-                self.adapter.set_block(new_gx, new_gy, new_gz, body.block_id)
-                body.active = False
-                continue
-
-            if (old_gx, old_gy, old_gz) != (new_gx, new_gy, new_gz):
-                self.adapter.set_block(old_gx, old_gy, old_gz, "minecraft:air")
-                self.adapter.set_block(new_gx, new_gy, new_gz, body.block_id)
-                body.grid_pos = (new_gx, new_gy, new_gz)
-
-            ck = (new_gx >> 4, new_gz >> 4)
-            self.chunk_energy[ck] = self.chunk_energy.get(ck, 0.0) + body.energy()
-
-        self.bodies = [b for b in self.bodies if b.active]
-
+        if self.tick_cnt % 20 == 0 and self.core.chunks:
+            keys = list(self.core.chunks.keys())
+            ck = keys[(self.tick_cnt // 20) % len(keys)]
+            st = self.core.chunks[ck]
+            self.step_energy_surge(st)
+            self.step_desertification(st)
+            self.inspect_unstable_structures(st)
 
 adapter = WorldAdapter()
-manager = PhysicsManager(adapter)
-
+core = PhysicsCore()
+engine = WorldEngine(adapter, core)
 
 @events.player_join
-def on_join(player):
-    adapter.bind(player)
-    player.send_message("§a[Newton Physics] Движок готов! Сломай нижний блок башни.")
+def on_join(player, *args):
+    adapter.bind(player=player)
+    player.send_message("§a[Realistic Core] 0.1.0 has been installed! Heating the core, killing unreality and computing the Joules. ATTENTION! This is ALPHA version, you may meet many bugs. Please report them on official Github page)")
 
 
 @events.block_break
-def on_break(player, pos, block):
-    adapter.bind(player)
+def on_break(player, pos, block=None, *args):
+    adapter.bind(player=player)
     bx = int(pos.x() if callable(pos.x) else pos.x)
     by = int(pos.y() if callable(pos.y) else pos.y)
     bz = int(pos.z() if callable(pos.z) else pos.z)
-    manager.on_block_broken(bx, by, bz)
-    if manager.bodies:
-        player.send_actionbar("§eОбрушение! Падает блоков: " + str(len(manager.bodies)))
 
+    st = engine.on_player_broke_block(bx, by, bz, block)
+    if st is not None and engine.blocks:
+        player.send_actionbar("§eПадает: " + str(len(engine.blocks)) + " | Масса чанка: " + str(int(st.current_mass)) + " т")
+
+@events.block_use
+def on_use(player, pos, block=None, *args):
+    adapter.bind(player=player)
+    bx = int(pos.x() if callable(pos.x) else pos.x)
+    by = int(pos.y() if callable(pos.y) else pos.y)
+    bz = int(pos.z() if callable(pos.z) else pos.z)
+    st = engine.ensure_chunk_surveyed(bx >> 4, bz >> 4, by)
+    total_e = st.ep + st.ek + st.u
+    status = "§cВСПЛЕСК!" if st.u > SURGE_ENERGY_THRESHOLD else ("§6ШАТКИЙ" if st.is_unstable() else "§aНОРМА")
+    player.send_actionbar(
+        "§b[" + st.biome + "] " + status
+        + " | M=" + str(int(st.current_mass)) + "/" + str(int(st.base_mass)) + "т"
+        + " | E=" + str(round(total_e, 1)) + " кДж"
+    )
 
 @events.server_tick
-def on_tick(server):
-    manager.tick()
+def on_tick(server, *args):
+    try:
+        adapter.bind(server=server)
+        engine.tick()
+    except Exception as e:
+        pythonmod.warn("tick error: " + str(e))
